@@ -1,0 +1,5 @@
+obj-m += ecnt_dmt_shim.o
+ecnt_dmt_shim-y := ecnt_dmt_wrapper.o ecnt_softfp_exports.o softfp_bundle.o
+
+obj-m += tc3162_dmt.o
+tc3162_dmt-y := ecnt_dmt_tmpl.o

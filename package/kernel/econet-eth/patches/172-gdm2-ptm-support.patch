@@ -1,0 +1,140 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: enable GDM2 / QDMA1 support for EN751221 VDSL2 PTM
+
+Fix gmac1 (id == 2) register base mapping (&eth->regs->port1.regs instead of
+port0.regs), keep GDM2 out of the GDM1-only PPE ingress path, configure GDM2
+and QDMA1 registers for PTM bearer 0 (channels 0..7, strip CRC, oversize >=
+1600, QDMA1 WRR/PSE buffer thresholds), and transmit GDM2 frames on channel 0.
+
+--- a/econet_eth.c
++++ b/econet_eth.c
+@@ -265,7 +265,7 @@
+ 					  false);
+ 	else if (id == 2)
+ 		dev = en75_alloc_gdm_port(&eth->pub, np,
+-					  &eth->regs->port0.regs,
++					  &eth->regs->port1.regs,
+ 					  eth->qdma[1],
+ 					  ETX_FPORT_GDM2,
+ 					  true);
+@@ -435,9 +435,8 @@
+ 		eth->ppe = NULL;
+ 	} else {
+ 		en75_ppe_start(eth->ppe);
+-		for (i = 0; i < ARRAY_SIZE(eth->ports); i++)
+-			if (eth->ports[i])
+-				en75_port_enable_ppe_fwd(eth->ports[i], eth->ppe);
++		if (eth->ports[0])
++			en75_port_enable_ppe_fwd(eth->ports[0], eth->ppe);
+ 		en75_whnat_set_ppe_qdma(eth->ppe, eth->qdma[0]);
+ 	}
+ 
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -175,7 +175,27 @@
+ 	en75_set_macaddr(port, dev->dev_addr);
+ 	/* TODO: When the PPE is setup, we will want to route
+ 	         evetything to that */
+-	en75_set_gdm_port_fwd_cfg(port, ETX_FPORT_QDMA0_CPU);
++	en75_set_gdm_port_fwd_cfg(port,
++				  port->fport == ETX_FPORT_GDM2 ?
++				  ETX_FPORT_QDMA1_CPU : ETX_FPORT_QDMA0_CPU);
++
++	en75_wreg((en75_rreg(&port->regs->cpu_reason_priority_lo) & 0x3fffffffU) |
++		  0x80000000U,
++		  &port->regs->cpu_reason_priority_lo);
++
++	if (port->fport == ETX_FPORT_GDM2) {
++		void __iomem *gdm2 = (void __iomem *)port->regs;
++		struct fwd_cfg fc = en75_rreg(&port->regs->fwd_cfg);
++
++		/* Disable special tag, enable channels 0..7, strip FCS for PTM */
++		writel(readl(gdm2 + 0x000) & ~0x2U, gdm2 + 0x000);
++		en75_wreg(en75_rreg(&port->regs->channels_enabled) | 0xffU,
++			  &port->regs->channels_enabled);
++		en75_wreg(0x000000ffU, &port->regs->enabled_tx_channels);
++		en75_wreg(0x000000ffU, &port->regs->enabled_rx_channels);
++		set_gdm_fwd_cfg_strip_crc(&fc, true);
++		en75_wreg(fc, &port->regs->fwd_cfg);
++	}
+ 
+ 	return 0;
+ }
+@@ -217,7 +237,10 @@
+ 
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);
+ 	set_gdm_len_th_runt_len(&rlt, 60);
+-	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + dev->mtu + ETH_FCS_LEN);
++	set_gdm_len_th_oversize_len(&rlt,
++		port->fport == ETX_FPORT_GDM2 ?
++		max_t(u32, ETH_HLEN + dev->mtu + ETH_FCS_LEN, 1600U) :
++		(ETH_HLEN + dev->mtu + ETH_FCS_LEN));
+ 	en75_wreg(rlt, &port->regs->rx_len_threshold);
+ 
+ 	return en75_qdma_use(port->qdma);
+@@ -239,7 +262,10 @@
+ 
+ 	guard(spinlock)(&port->reg_lock);
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);
+-	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + mtu + ETH_FCS_LEN);
++	set_gdm_len_th_oversize_len(&rlt,
++		port->fport == ETX_FPORT_GDM2 ?
++		max_t(u32, ETH_HLEN + mtu + ETH_FCS_LEN, 1600U) :
++		(ETH_HLEN + mtu + ETH_FCS_LEN));
+ 	en75_wreg(rlt, &port->regs->rx_len_threshold);
+ 
+ 	WRITE_ONCE(dev->mtu, mtu);
+@@ -255,7 +281,10 @@
+ 	union desc_msg msg = {0};
+ 
+ 	qid = skb_get_queue_mapping(skb);
+-	set_etx_channel(&msg.etx, qid / EN75_NUM_QUEUES);
++	if (port->fport == ETX_FPORT_GDM2)
++		set_etx_channel(&msg.etx, 0);
++	else
++		set_etx_channel(&msg.etx, qid / EN75_NUM_QUEUES);
+ 	set_etx_queue(&msg.etx, qid % EN75_NUM_QUEUES);
+ 	set_etx_fport(&msg.etx, port->fport);
+ 
+@@ -270,7 +299,7 @@
+ 		 * leaves the partial pseudo-header checksum in place, so TCP
+ 		 * and UDP arrive corrupt (ICMPv6, checksummed in software,
+ 		 * still works). Fall back to a software checksum. */
+-		if (netdev_uses_dsa(dev)) {
++		if (netdev_uses_dsa(dev) || port->fport == ETX_FPORT_GDM2) {
+ 			if (skb_checksum_help(skb))
+ 				goto error;
+ 		} else {
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -1153,9 +1153,27 @@
+ 	en75_wreg(0U, &qdma->regs->cpu_rx_limit);
+ 
+ 	struct qregs_tx_congest_cfg cngst_cfg = {0};
+-	set_qregs_tx_congest_cfg_tail_drop_en(&cngst_cfg, true);
+-	set_qregs_tx_congest_cfg_dei_drop_en(&cngst_cfg, true);
+-	en75_wreg(cngst_cfg, &qdma->regs->tx_congest_cfg);
++	if (qdma->id == 1) {
++		struct wrr_mode wm = en75_rreg(&qdma->regs->wrr_mode);
++
++		en75_wreg(0U, &qdma->regs->tx_meter_cfg);
++		set_qregs_tx_congest_cfg_tail_drop_en(&cngst_cfg, false);
++		set_qregs_tx_congest_cfg_dei_drop_en(&cngst_cfg, false);
++		en75_wreg(cngst_cfg, &qdma->regs->tx_congest_cfg);
++		en75_wreg(((struct qregs_tx_congest_thr) {
++				.max = 0x1e00,
++				.min = 0x1300,
++			}), &qdma->regs->tx_congest_thr);
++		en75_wreg(0xffff00ffU, &qdma->regs->tx_per_ch_dthr);
++		en75_wreg(0xffff00ffU, &qdma->regs->tx_per_q_dthr);
++		wm.word |= 0x80000008U;
++		en75_wreg(wm, &qdma->regs->wrr_mode);
++		en75_wreg(0xa0200020U, &qdma->regs->buf_usage_cfg);
++	} else {
++		set_qregs_tx_congest_cfg_tail_drop_en(&cngst_cfg, true);
++		set_qregs_tx_congest_cfg_dei_drop_en(&cngst_cfg, true);
++		en75_wreg(cngst_cfg, &qdma->regs->tx_congest_cfg);
++	}
+ 
+ 	return 0;
+ }

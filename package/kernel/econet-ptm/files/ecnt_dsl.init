@@ -1,0 +1,121 @@
+#!/bin/sh /etc/rc.common
+# EcoNet EN751221 / EN751627 Zero-Blob VDSL2/ADSL2+ DMT + PTM Servisi
+
+START=18
+STOP=85
+
+DMT_DIR="/etc/dmt"
+DMT_KO="/etc/dmt/tc3162_dmt_618.ko"
+DMT_RAW_FALLBACK="/etc/dmt/tc3162_dmt.raw.ko"
+TMPL_KO="/usr/lib/ecnt-dmt/tmpl.ko"
+REPATCH="/usr/sbin/ecnt-dmt-repatch"
+
+find_backup_mtds() {
+	local label dev
+	for label in master_slot tclinux_slave tclinux rootfs_backup backup; do
+		dev=$(awk -F: -v lbl="\"$label\"" '$0 ~ lbl {print $1}' /proc/mtd 2>/dev/null)
+		for d in $dev; do
+			echo "/dev/$d"
+		done
+	done
+}
+
+ensure_dmt_module() {
+	local kver="$1"
+	local mtd raw_tmp="/tmp/tc3162_dmt.raw.ko" log_tmp="/tmp/ecnt_dmt.log"
+
+	if [ -s "$DMT_KO" ] && "$REPATCH" check-vermagic "$DMT_KO" "$kver" >/dev/null 2>&1; then
+		return 0
+	fi
+
+	if [ ! -x "$REPATCH" ] || [ ! -r "$TMPL_KO" ]; then
+		logger -t ecnt_dsl "HATA: $REPATCH veya $TMPL_KO bulunamadi"
+		return 1
+	fi
+
+	mkdir -p "$DMT_DIR"
+
+	# 1. Kullanici tarafindan manuel konulan ham modul varsa dogrudan yamala
+	if [ -s "$DMT_RAW_FALLBACK" ]; then
+		logger -t ecnt_dsl "$DMT_RAW_FALLBACK $kver icin yamalaniyor..."
+		if "$REPATCH" repatch "$DMT_RAW_FALLBACK" "$TMPL_KO" "$DMT_KO" >"$log_tmp" 2>&1; then
+			logger -t ecnt_dsl < "$log_tmp"
+			rm -f "$log_tmp"
+			sync
+			return 0
+		fi
+		logger -t ecnt_dsl < "$log_tmp"
+		rm -f "$log_tmp"
+	fi
+
+	# 2. Cihazin kendi fabrikasyon yedek flash bolumunden tek seferlik otomatik cikar
+	for mtd in $(find_backup_mtds); do
+		[ -r "$mtd" ] || continue
+		logger -t ecnt_dsl "Stok tc3162_dmt.ko araniyor: $mtd"
+		if "$REPATCH" extract "$mtd" "$raw_tmp" >"$log_tmp" 2>&1; then
+			logger -t ecnt_dsl < "$log_tmp"
+			if "$REPATCH" repatch "$raw_tmp" "$TMPL_KO" "$DMT_KO" >"$log_tmp" 2>&1; then
+				logger -t ecnt_dsl < "$log_tmp"
+				rm -f "$raw_tmp" "$log_tmp"
+				sync
+				logger -t ecnt_dsl "tc3162_dmt.ko $mtd bolumunden hazirlandi ($kver)"
+				return 0
+			fi
+		fi
+		[ -s "$log_tmp" ] && logger -t ecnt_dsl < "$log_tmp"
+		rm -f "$raw_tmp" "$log_tmp"
+	done
+
+	logger -t ecnt_dsl "UYARI: Stok tc3162_dmt.ko yedek flash bolumlerinde bulunamadi (manuel: $DMT_RAW_FALLBACK)"
+	return 1
+}
+
+start() {
+	local kver
+	kver="$(uname -r)"
+
+	[ -d /sys/class/net/eth1 ] && ip link set eth1 down 2>/dev/null
+
+	grep -q "^ecnt_dmt_shim " /proc/modules || insmod "/lib/modules/${kver}/ecnt_dmt_shim.ko"
+
+	if ! grep -q "^tc3162_dmt " /proc/modules; then
+		if ensure_dmt_module "$kver"; then
+			insmod "$DMT_KO" || logger -t ecnt_dsl "HATA: insmod $DMT_KO basarisiz"
+		fi
+	fi
+
+	if grep -q "^tc3162_dmt " /proc/modules; then
+		grep -q "^econet_ptm " /proc/modules || insmod "/lib/modules/${kver}/econet_ptm.ko"
+	fi
+
+	if [ -w /proc/ecnt_dsl/cmd ] && grep -q "^tc3162_dmt " /proc/modules; then
+		if [ "$(uci -q get dsl.general.enabled)" = "0" ]; then
+			echo "kick 0" > /proc/ecnt_dsl/cmd
+			logger -t ecnt_dsl "DSL devre disi (dsl.general.enabled=0), DMT kick durduruldu"
+		elif grep -q "econet,en751627" /proc/device-tree/compatible 2>/dev/null; then
+			# EN751627 MIPS GIC delivers DMT IRQ 19 natively in hardware (no polling kick needed)
+			echo "kick 0" > /proc/ecnt_dsl/cmd
+			echo "multimode" > /proc/ecnt_dsl/cmd
+			logger -t ecnt_dsl "EN751627 DMT PHY baslatildi (GIC native IRQ, multimode)"
+		else
+			local dmtd_pid
+			dmtd_pid=$(ps | awk '/\[dmtd\]/{print $1; exit}')
+			[ -n "$dmtd_pid" ] && command -v taskset >/dev/null 2>&1 && taskset -p 1 "$dmtd_pid" >/dev/null 2>&1
+			if command -v taskset >/dev/null 2>&1; then
+				taskset 1 sh -c 'echo "kick 150" > /proc/ecnt_dsl/cmd'
+			else
+				echo "kick 150" > /proc/ecnt_dsl/cmd
+			fi
+			echo "ghs set profile 17a_multi" > /proc/ecnt_dsl/cmd
+			echo "multimode" > /proc/ecnt_dsl/cmd
+			logger -t ecnt_dsl "EN751221 DMT PHY baslatildi (CPU0 pin, kick=150, 17a_multi, multimode)"
+		fi
+	fi
+}
+
+stop() {
+	[ -w /proc/ecnt_dsl/cmd ] && echo "kick 0" > /proc/ecnt_dsl/cmd
+	if [ -w /proc/ecnt_ptm/reset ]; then
+		echo 1 > /proc/ecnt_ptm/reset
+	fi
+}

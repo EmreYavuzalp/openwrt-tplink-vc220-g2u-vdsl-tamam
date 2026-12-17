@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+#include "en751221.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "TP-Link VC220-G2U";
+	compatible = "tplink,vc220-g2u", "econet,en751221";
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x8000000>;	/* 128 MB */
+	};
+
+	chosen {
+		stdout-path = "/serial@1fbf0000:115200";
+		linux,usable-memory-range = <0x00020000 0x07fe0000>;
+		bootargs = "ubi.mtd=ubi";
+	};
+
+	/*
+	 * Reset butonu GPIO'su cihazda hiç doğrulanmamıştı (DTS'te node yoktu).
+	 * Pin numarası, aynı EcoNet EN751221 ailesinden ama farklı SKU olan
+	 * kardeş cihaz TP-Link VC220-G3u v2'nin açık kaynak derlemesinden
+	 * (github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme, DTS'i
+	 * stok firmware /proc/tc3162/led_def + /proc/mtd dump'larından
+	 * çıkarılmış) alındı: gpio0 6, ACTIVE_LOW, KEY_RESTART. G2U, G3u v2'nin
+	 * DSL'siz SKU'su olduğu için PCB'nin aynı/çok benzer olması bekleniyor
+	 * ama HENÜZ bu G2U donanımında doğrulanmadı — sadece wps/wlan pinleri
+	 * (gpio0 26/27) ham GPIO taramasında idle-high okunarak dolaylı
+	 * tutarlılık gösterdi. WPS/wifi butonları, C5v'de yaşanan floating-pin
+	 * (sahte failsafe tetikleme) ve yanlışlıkla kalıcı UCI commit riski
+	 * yüzünden kasıtlı olarak eklenmedi — sadece reset.
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <20>;
+
+		key-reset {
+			label = "reset";
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+	};
+
+	dmt: dmt@1f900000 {
+		compatible = "econet,en751221-dmt";
+		reg = <0x1f900000 0x20000>;
+		interrupt-parent = <&intc>;
+		interrupts = <19>;
+	};
+
+	ptm: ptm@1fb62000 {
+		compatible = "econet,en751221-ptm";
+		reg = <0x1fb62000 0x1000>;
+		econet,gmac = <&gmac1>;
+	};
+};
+
+&nand {
+	status = "okay";
+	econet,bmt;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * Stock MTD layout (from vc220-bootlog-stok.txt):
+		 *   0x000000-0x020000  boot
+		 *   0x020000-0x0a0000  romfile     (base MAC @ 0x2000)
+		 *   0x0a0000-0x1a0000  config      (boot_flag @ 0x120000, flag=1)
+		 *   0x1a0000-0x1e0000  radio       (2.4G @ 0x0, 5G MT7663 @ 0x20000)
+		 *   0x1e0000-0x23e0000 master slot (unused; boot_flag=1 boots slave)
+		 *   0x23e0000-0x27e0000 kernel     (4 MB, raw tplink-v2-header + LZMA)
+		 *   0x27e0000-0x7300000 ubi        (75 MB, squashfs + UBIFS overlay)
+		 *   0x7300000-0x8000000 reserve_area
+		 */
+		partition@0 {
+			label = "boot";
+			reg = <0x0 0x20000>;
+			read-only;
+		};
+
+		partition@20000 {
+			label = "romfile";
+			reg = <0x20000 0x80000>;
+			read-only;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				macaddr_romfile: macaddr@2000 {
+					compatible = "mac-base";
+					reg = <0x2000 0x6>;
+					#nvmem-cell-cells = <1>;
+				};
+			};
+		};
+
+		partition@a0000 {
+			label = "config";
+			reg = <0xa0000 0x100000>;
+		};
+
+		radio: partition@1a0000 {
+			label = "radio";
+			reg = <0x1a0000 0x40000>;
+			read-only;
+		};
+
+		/*
+		 * Stok firmware'in dual-slot (A/B) failover şemasındaki "master"
+		 * yuvası — bizim partition tablomuz hiç kullanmıyor (OpenWrt hep
+		 * "slave" yuvasına, aşağıdaki kernel+ubi'ye yazıyor). boot_flag=1
+		 * olduğu için cihaz hep slave'den açılıyor, bu yüzden master yuvası
+		 * hiç flaşlanmadı/bozulmadı — orijinal fabrika imajı (DMT/ADSL
+		 * firmware'i dahil) muhtemelen hâlâ burada duruyor. Sadece teşhis/
+		 * arşivleme amaçlı salt-okunur açıldı, ASLA yazılmayacak.
+		 */
+		master_slot: partition@1e0000 {
+			label = "master_slot";
+			reg = <0x1e0000 0x2200000>;
+			read-only;
+		};
+
+		partition@23e0000 {
+			label = "kernel";
+			reg = <0x23e0000 0x400000>;
+		};
+
+		partition@27e0000 {
+			label = "ubi";
+			reg = <0x27e0000 0x4b20000>;
+		};
+
+		partition@7300000 {
+			label = "reserve_area";
+			reg = <0x7300000 0xd00000>;
+			read-only;
+		};
+	};
+};
+
+&gmac0 {
+	status = "okay";
+	nvmem-cells = <&macaddr_romfile 2>;
+	nvmem-cell-names = "mac-address";
+};
+
+&gmac1 {
+	status = "okay";
+	nvmem-cells = <&macaddr_romfile 3>;
+	nvmem-cell-names = "mac-address";
+};
+
+/*
+ * On-die EN751221 internal switch (switch0 @ 0x1fb58000, mt7530-mmio DSA):
+ * Confirmed from vc220-bootlog-stok.txt ("User Internal switch, type 10"):
+ *   fsw_port0..3 -> fsw_phy0..3 (MDIO 8..11, 10/100 FE PHYs)
+ *   fsw_port4    -> fsw_phy4    (MDIO 12, 1000M GE PHY -> Gigabit WAN)
+ */
+&fsw_phy0 {
+	status = "okay";
+};
+&fsw_phy1 {
+	status = "okay";
+};
+&fsw_phy2 {
+	status = "okay";
+};
+&fsw_phy3 {
+	status = "okay";
+};
+&fsw_phy4 {
+	status = "okay";
+};
+
+&fsw_port0 {
+	status = "okay";
+	label = "lan1";
+};
+&fsw_port1 {
+	status = "okay";
+	label = "lan2";
+};
+&fsw_port2 {
+	status = "okay";
+	label = "lan3";
+};
+&fsw_port3 {
+	status = "okay";
+	label = "lan4";
+};
+&fsw_port4 {
+	status = "okay";
+	label = "wan";
+};
+
+&pcie0 {
+	status = "okay";
+};
+&pcie1 {
+	status = "okay";
+};
+
+/* MT7592N / MT7603 2.4 GHz (mt7603e), EEPROM at radio offset 0x0 */
+&slot0 {
+	wifi@0,0 {
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		mediatek,mtd-eeprom = <&radio 0x0>;
+		nvmem-cells = <&macaddr_romfile 0>;
+		nvmem-cell-names = "mac-address";
+	};
+};
+
+/* MT7613 / MT7663 5 GHz (mt7615e + mt7663-firmware-ap), EEPROM at radio offset 0x20000 */
+&slot1 {
+	wifi@0,0 {
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		mediatek,mtd-eeprom = <&radio 0x20000>;
+		nvmem-cells = <&macaddr_romfile 1>;
+		nvmem-cell-names = "mac-address";
+		ieee80211-freq-limit = <5000000 6000000>;
+	};
+};

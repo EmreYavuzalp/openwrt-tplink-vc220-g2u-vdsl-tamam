@@ -1,0 +1,10 @@
+#!/bin/sh
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+tplink,vc220-g2u|turktelekom,vc220|tplink,archer-c5v) ;;
+*) exit 0 ;;
+esac
+
+/etc/init.d/router-iptv enable
+/etc/init.d/router-iptv start
+
+exit 0
